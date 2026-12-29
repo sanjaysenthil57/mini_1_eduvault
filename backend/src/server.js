@@ -8,14 +8,22 @@ import multer from 'multer';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { registerExpandedModules } from './modules_m10_m15.js';
+import { createRateLimiter } from './rateLimit.js';
 
 dotenv.config();
 const app = express();
+app.set('trust proxy', 1);
 const allowedOrigins = new Set([
   ...(process.env.CLIENT_URL || 'http://localhost:5174').split(',').map(v => v.trim()).filter(Boolean),
   'http://localhost:5174',
   'http://127.0.0.1:5174'
 ]);
+app.use((req, res, next) => {
+  if (req.headers['access-control-request-private-network']) {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+  next();
+});
 app.use(cors({
   origin: (origin, cb) => {
     if (!origin || allowedOrigins.has(origin)) {
@@ -25,6 +33,29 @@ app.use(cors({
   }
 }));
 app.use(express.json());
+const apiLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  keyPrefix: 'api',
+  message: 'Too many requests, please try again later.'
+});
+const authLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  keyPrefix: 'auth',
+  message: 'Too many authentication attempts, please try again in 15 minutes.'
+});
+const aiQuizLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 20,
+  keyPrefix: 'ai',
+  message: 'Too many AI or quiz generation requests. Please wait a minute and try again.'
+});
+app.use('/api', apiLimiter);
+app.use('/api/auth/login', authLimiter);
+app.use('/api/auth/register', authLimiter);
+app.use('/api/ai/chat', aiQuizLimiter);
+app.use('/api/quizzes/generate', aiQuizLimiter);
 const uploadDir = path.resolve('uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
 const storage = multer.diskStorage({
@@ -101,7 +132,7 @@ const audit = (user, action, targetType, targetId, details = '') => AuditLog.cre
 const auth = (req, res, next) => {
   let claims;
   try {
-    const token = (req.headers.authorization || '').replace('Bearer ', '');
+    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     claims = jwt.verify(token, process.env.JWT_SECRET || 'dev_secret_change_me');
   } catch { res.status(401).json({ message: 'Please login again.' }); }
   if (!claims) return;
@@ -182,6 +213,7 @@ app.post('/api/auth/register', async (req, res) => {
 });
 app.post('/api/auth/login', async (req, res) => {
   if (!isValidLowercaseEmail(req.body.email)) return res.status(400).json({ message: 'Email ID must contain only lowercase letters and numbers (no capital letters)' });
+  if (typeof req.body.password !== 'string' || !req.body.password) return res.status(400).json({ message: 'Email and password are required' });
   const email = normalizeEmail(req.body.email);
   const registrationNumber = normalizeRegisterNumber(req.body.registerNumber);
   const user = await User.findOne({ email }) || await User.findOne({ email: { $regex: `^${escapeRegex(email)}$`, $options: 'i' } });
